@@ -3,6 +3,8 @@ Test configuration and fixtures.
 """
 
 import asyncio
+import shutil
+import tempfile
 from typing import IO
 from unittest.mock import AsyncMock, MagicMock
 
@@ -61,9 +63,27 @@ async def shell_executor_with_mock(mock_process_manager):
 
 
 @pytest.fixture
-def temp_test_dir(tmpdir):
-    """Provide a temporary test directory."""
-    return str(tmpdir)
+def shell_executor():
+    """Fixture to create a ShellExecutor with a set of allowed commands."""
+    # Using python to run commands makes them more cross-platform
+    allowed_commands = [
+        "python",
+        "ls",
+        "echo",
+        "cat",
+    ]
+    return ShellExecutor(allow_commands=allowed_commands)
+
+
+@pytest.fixture
+def temp_test_dir():
+    """Fixture to create a temporary test directory and ensure it's cleaned up."""
+    try:
+        d = tempfile.mkdtemp()
+        yield d
+    finally:
+        # Use ignore_errors=True to handle race conditions on Windows
+        shutil.rmtree(d, ignore_errors=True)
 
 
 @pytest_asyncio.fixture(scope="function")

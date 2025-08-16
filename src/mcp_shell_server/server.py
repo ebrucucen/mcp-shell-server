@@ -1,151 +1,80 @@
 import asyncio
 import logging
-import traceback
-from collections.abc import Sequence
-from typing import Any
+import os
+import sys
+from typing import Any, Dict, List
 
-from mcp.server import Server
-from mcp.types import TextContent, Tool
+from mcp.server.fastmcp.server import FastMCP
+from mcp.server.fastmcp.tools import ToolManager
 
-from .shell_executor import ShellExecutor
-from .version import __version__
+from mcp_shell_server.shell_executor import ShellExecutor
 
-# Configure logging
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("mcp-shell-server")
-
-app: Server = Server("mcp-shell-server")
+if sys.platform != "win32":
+    import pwd
 
 
-class ExecuteToolHandler:
-    """Handler for shell command execution"""
+class MCPShellServer:
+    """A server that executes shell commands."""
 
-    name = "shell_execute"
-    description = "Execute a shell command"
+    def __init__(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 8080,
+        allow_commands: List[str] = None,
+    ):
+        self.host = host
+        self.port = port
+        self.allow_commands = allow_commands or []
+        self._server = None
+        self._tool_manager = ToolManager()
+        self.shell_executor = ShellExecutor(allow_commands=self.allow_commands)
 
-    def __init__(self):
-        self.executor = ShellExecutor()
+        # Register tools
+        self._tool_manager.register(list_tools)
+        self._tool_manager.register(call_tool)
 
-    def get_allowed_commands(self) -> list[str]:
-        """Get the allowed commands"""
-        return self.executor.validator.get_allowed_commands()
-
-    def get_tool_description(self) -> Tool:
-        """Get the tool description for the execute command"""
-        return Tool(
-            name=self.name,
-            description=f"{self.description}\nAllowed commands: {', '.join(self.get_allowed_commands())}",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "command": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Command and its arguments as array",
-                    },
-                    "stdin": {
-                        "type": "string",
-                        "description": "Input to be passed to the command via stdin",
-                    },
-                    "directory": {
-                        "type": "string",
-                        "description": "Absolute path to a working directory where the command will be executed",
-                    },
-                    "timeout": {
-                        "type": "integer",
-                        "description": "Maximum execution time in seconds",
-                        "minimum": 0,
-                    },
-                },
-                "required": ["command", "directory"],
-            },
+    async def start(self):
+        """Start the server."""
+        self._server = FastMCP(
+            tool_manager=self._tool_manager,
+            host=self.host,
+            port=self.port,
+            title="MCP Shell Server",
         )
+        # Pass the server instance to the tools
+        list_tools.server = self
+        call_tool.server = self
+        await self._server.run_streamable_http_async()
 
-    async def run_tool(self, arguments: dict) -> Sequence[TextContent]:
-        """Execute the shell command with the given arguments"""
-        command = arguments.get("command", [])
-        stdin = arguments.get("stdin")
-        directory = arguments.get("directory", "/tmp")  # default to /tmp for safety
-        timeout = arguments.get("timeout")
-
-        if not command:
-            raise ValueError("No command provided")
-
-        if not isinstance(command, list):
-            raise ValueError("'command' must be an array")
-
-        # Make sure directory exists
-        if not directory:
-            raise ValueError("Directory is required")
-
-        content: list[TextContent] = []
-        try:
-            # Handle execution with timeout
-            try:
-                result = await asyncio.wait_for(
-                    self.executor.execute(
-                        command, directory, stdin, None
-                    ),  # Pass None for timeout
-                    timeout=timeout,
-                )
-            except asyncio.TimeoutError as e:
-                raise ValueError("Command execution timed out") from e
-
-            if result.get("error"):
-                raise ValueError(result["error"])
-
-            # Add stdout if present
-            if result.get("stdout"):
-                content.append(TextContent(type="text", text=result["stdout"]))
-
-            # Add stderr if present (filter out specific messages)
-            stderr = result.get("stderr")
-            if stderr and "cannot set terminal process group" not in stderr:
-                content.append(TextContent(type="text", text=stderr))
-
-        except asyncio.TimeoutError as e:
-            raise ValueError(f"Command timed out after {timeout} seconds") from e
-
-        return content
+    def stop(self):
+        """Stop the server."""
+        if self._server and self._server.should_exit:
+            self._server.should_exit = True
 
 
-# Initialize tool handlers
-tool_handler = ExecuteToolHandler()
-
-
-@app.list_tools()
-async def list_tools() -> list[Tool]:
+async def list_tools(server: MCPShellServer) -> Dict[str, Any]:
     """List available tools."""
-    return [tool_handler.get_tool_description()]
+    return {"tools": server._tool_manager.get_tools()}
 
 
-@app.call_tool()
-async def call_tool(name: str, arguments: Any) -> Sequence[TextContent]:
-    """Handle tool calls"""
-    try:
-        if name != tool_handler.name:
-            raise ValueError(f"Unknown tool: {name}")
-
-        if not isinstance(arguments, dict):
-            raise ValueError("Arguments must be a dictionary")
-
-        return await tool_handler.run_tool(arguments)
-
-    except Exception as e:
-        logger.error(traceback.format_exc())
-        raise RuntimeError(f"Error executing command: {str(e)}") from e
+async def call_tool(
+    server: MCPShellServer, name: str, arguments: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Call a tool."""
+    if name == "shell_execute":
+        return await server.shell_executor.execute(**arguments)
+    else:
+        raise ValueError(f"Tool not found: {name}")
 
 
-async def main() -> None:
-    """Main entry point for the MCP shell server"""
-    logger.info(f"Starting MCP shell server v{__version__}")
-    try:
-        from mcp.server.stdio import stdio_server
+def main():
+    """Main entry point."""
+    logging.basicConfig(level=logging.INFO)
+    allow_commands_str = os.environ.get("ALLOW_COMMANDS", "")
+    allow_commands = [cmd.strip() for cmd in allow_commands_str.split(",") if cmd.strip()]
+    server = MCPShellServer(allow_commands=allow_commands)
+    asyncio.run(server.start())
 
-        async with stdio_server() as (read_stream, write_stream):
-            await app.run(
-                read_stream, write_stream, app.create_initialization_options()
-            )
-    except Exception as e:
-        logger.error(f"Server error: {str(e)}")
-        raise
+
+if __name__ == "__main__":
+    main()

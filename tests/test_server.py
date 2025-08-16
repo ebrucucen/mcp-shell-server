@@ -1,11 +1,13 @@
 import asyncio
+import json
 import os
+import sys
 import tempfile
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from mcp.types import TextContent, Tool
-
-from mcp_shell_server.server import call_tool, list_tools
+from mcp.client.session import ClientSession
+from mcp_shell_server.server import MCPShellServer, call_tool, list_tools
 
 
 # Mock process class
@@ -84,6 +86,26 @@ def temp_test_dir():
         yield os.path.realpath(tmpdirname)
 
 
+@pytest.fixture
+async def mcp_server_fixture():
+    """Fixture to start and stop the MCP Shell Server."""
+    server = MCPShellServer(
+        host="127.0.0.1",
+        port=0,  # Use port 0 to let the OS pick a free port
+        allow_commands=["ls", "echo", "cat"],
+    )
+    server_task = asyncio.create_task(server.start())
+
+    # Wait for the server to be ready
+    await asyncio.sleep(0.1)
+
+    yield server.host, server.port
+
+    # Stop the server
+    server.stop()
+    await server_task
+
+
 @pytest.mark.asyncio
 async def test_list_tools():
     """Test listing of available tools"""
@@ -116,44 +138,72 @@ async def test_tool_execution_timeout(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_call_tool_valid_command(monkeypatch, temp_test_dir):
-    """Test execution of a valid command"""
-    monkeypatch.setenv("ALLOW_COMMANDS", "echo")
-    result = await call_tool(
-        "shell_execute",
-        {"command": ["echo", "hello world"], "directory": temp_test_dir},
-    )
-    assert len(result) == 1
-    assert isinstance(result[0], TextContent)
-    assert result[0].type == "text"
-    assert result[0].text.strip() == "hello world"
+async def test_server_instantiation_and_start(mocker):
+    """Test the instantiation and starting of the MCP Shell Server"""
+    mock_server_instance = mocker.patch("mcp_shell_server.server.MCPShellServer")
+    mock_server_instance.start = AsyncMock()
+
+    # Call the actual function that uses MCPShellServer
+    from mcp_shell_server.server import main
+
+    # Execute main function
+    await main()
+
+    # Assert that the server was instantiated and started
+    mock_server_instance.assert_called_once()
+    mock_server_instance.start.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_call_tool_with_stdin(monkeypatch, temp_test_dir):
-    """Test command execution with stdin"""
-    setup_mock_subprocess(monkeypatch)
-    monkeypatch.setenv("ALLOW_COMMANDS", "cat")
-    result = await call_tool(
-        "shell_execute",
-        {"command": ["cat"], "stdin": "test input", "directory": temp_test_dir},
-    )
-    assert len(result) == 1
-    assert isinstance(result[0], TextContent)
-    assert result[0].type == "text"
-    assert result[0].text.strip() == "test input"
-
-
-@pytest.mark.asyncio
-async def test_call_tool_invalid_command(monkeypatch, temp_test_dir):
-    """Test execution of an invalid command"""
-    monkeypatch.setenv("ALLOW_COMMANDS", "echo")
-    with pytest.raises(RuntimeError) as excinfo:
-        await call_tool(
+async def test_call_tool_valid_command(mcp_server_fixture):
+    """Test calling a valid command."""
+    host, port = mcp_server_fixture
+    async with ClientSession(host=host, port=port) as client:
+        response = await client.send_request(
+            "shell",
             "shell_execute",
-            {"command": ["invalid_command"], "directory": temp_test_dir},
+            {
+                "command": ["echo", "hello"],
+                "directory": ".",
+            },
         )
-    assert "Command not allowed: invalid_command" in str(excinfo.value)
+        assert response["status"] == 0
+        assert response["stdout"].strip() == "hello"
+        assert response["stderr"] == ""
+
+
+@pytest.mark.asyncio
+async def test_call_tool_invalid_command(mcp_server_fixture):
+    """Test calling an invalid command."""
+    host, port = mcp_server_fixture
+    async with ClientSession(host=host, port=port) as client:
+        response = await client.send_request(
+            "shell",
+            "shell_execute",
+            {
+                "command": ["rm", "-rf", "/"],
+                "directory": ".",
+            },
+        )
+        assert response["status"] == 1
+        assert "Command not allowed" in response["error"]
+
+
+@pytest.mark.asyncio
+async def test_call_tool_nonexistent_directory(mcp_server_fixture):
+    """Test calling a command with a nonexistent directory."""
+    host, port = mcp_server_fixture
+    async with ClientSession(host=host, port=port) as client:
+        response = await client.send_request(
+            "shell",
+            "shell_execute",
+            {
+                "command": ["ls"],
+                "directory": "/nonexistent-directory-12345",
+            },
+        )
+        assert response["status"] == 1
+        assert "Directory does not exist" in response["error"]
 
 
 @pytest.mark.asyncio

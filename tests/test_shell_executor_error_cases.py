@@ -1,9 +1,10 @@
 import asyncio
 import os
 import tempfile
+from unittest.mock import MagicMock
 
 import pytest
-
+from mcp_shell_server.process_manager import ProcessManager
 from mcp_shell_server.shell_executor import ShellExecutor
 
 
@@ -13,11 +14,16 @@ def clear_env(monkeypatch):
 
 
 @pytest.fixture
+def shell_executor():
+    """Fixture to create a ShellExecutor."""
+    return ShellExecutor(allow_commands=["ls", "echo", "cat", "sleep"])
+
+
+@pytest.fixture
 def temp_test_dir():
-    """Create a temporary directory for testing"""
+    """Fixture to create a temporary test directory."""
     with tempfile.TemporaryDirectory() as tmpdirname:
-        # Return the real path to handle macOS /private/tmp symlink
-        yield os.path.realpath(tmpdirname)
+        yield tmpdirname
 
 
 @pytest.mark.asyncio
@@ -96,3 +102,56 @@ async def test_directory_validation():
     # Test non-existent directory
     with pytest.raises(ValueError, match="Directory does not exist"):
         executor._validate_directory("/nonexistent/directory")
+
+
+@pytest.mark.asyncio
+async def test_execute_nonexistent_command(shell_executor, temp_test_dir):
+    """Test executing a nonexistent command."""
+    result = await shell_executor.execute(
+        command=["nonexistentcommand12345"], directory=temp_test_dir
+    )
+    assert result["status"] != 0
+    assert "not found" in result["stderr"].lower() or "not recognized" in result["stderr"].lower()
+
+
+@pytest.mark.asyncio
+async def test_execute_command_with_error(shell_executor, temp_test_dir):
+    """Test executing a command that produces an error."""
+    # 'cat' on a nonexistent file should produce an error
+    result = await shell_executor.execute(
+        command=["cat", "nonexistent-file-for-sure"], directory=temp_test_dir
+    )
+    assert result["status"] != 0
+    assert "No such file or directory" in result["stderr"] or "cannot find the file" in result["stderr"]
+
+
+@pytest.mark.asyncio
+async def test_execute_in_nonexistent_directory(shell_executor):
+    """Test executing a command in a nonexistent directory."""
+    result = await shell_executor.execute(
+        command=["ls"], directory="/nonexistent-directory-for-sure-123"
+    )
+    assert result["status"] == 1
+    assert "Directory does not exist" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_execute_command_not_allowed(temp_test_dir):
+    """Test executing a command that is not in the allow list."""
+    # Create an executor with a very limited command list
+    executor = ShellExecutor(allow_commands=["ls"])
+    result = await executor.execute(command=["echo", "hello"], directory=temp_test_dir)
+    assert result["status"] == 1
+    assert "Command not allowed" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_execute_with_timeout(shell_executor, temp_test_dir):
+    """Test command execution with a timeout."""
+    # Use Python to ensure a cross-platform long-running command
+    long_running_command = ["python", "-c", "import time; time.sleep(5)"]
+    result = await shell_executor.execute(
+        command=long_running_command, directory=temp_test_dir, timeout=1
+    )
+    assert result["status"] == -1
+    assert "Command timed out" in result["error"]
